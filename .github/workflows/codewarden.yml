@@ -1,0 +1,596 @@
+# CodeWarden scan 3.13.0: checks every push and pull request for malware with CodeWarden's rules.
+# Made by the CodeWarden app. It sends nothing anywhere. When a push carries malware it removes the bad files and pushes the clean branch, with GitHub's own one-run token.
+# If you change this file, CodeWarden checks it like any other file.
+name: CodeWarden
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    name: CodeWarden scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Check the changed files
+        env:
+          CW_BEFORE: ${{ github.event.before }}
+          CW_BASE: ${{ github.event.pull_request.base.sha }}
+          CW_REF: ${{ github.ref }}
+          CW_DEFAULT: ${{ github.event.repository.default_branch }}
+          CW_AUTOCLEAN: "1"
+        run: |
+          python3 - <<'CODEWARDEN_PY'
+          """Malware markers and content checks shared by every scan.
+
+          Known indicators come from the PolinRider campaign that hit our GitHub repos in Nov-Dec 2026
+          (found on 2026-11-29), plus well-known npm supply-chain campaigns. Heuristics catch new variants
+          of the same tricks. Nothing here ever runs the code it looks at.
+          """
+          import hashlib
+          import json
+          import os
+          import sys
+          import re
+
+          SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+          R = re.compile
+
+          # Exact indicators: a hit means the file is part of a known attack.
+          IOC = [
+              ("C2 server IP (PolinRider)", R(r"95\.135\.181\.84"), "CRITICAL"),
+              ("PolinRider wallet address", R(r"0x1eEf0849EDa15d87f64e51C73C8442Cf3c8bCEF3", re.I), "CRITICAL"),
+              ("PolinRider C2 path /0x/cls", R(r"/0x/cls\b|['\"`]/0x/ls['\"`]"), "CRITICAL"),
+              ("PolinRider campaign tag A10-*", R(r"A10-\*\d{3,5}-\d"), "CRITICAL"),
+              ("npm-ws backdoor runner", R(r"npm-ws-runner|\.npm-ws\b"), "CRITICAL"),
+              ("Cursor/Electron implant main.inz", R(r"main\.inz\b"), "CRITICAL"),
+              ("Backdoor: atob(process.env...)", R(r"atob\(\s*process\.env"), "CRITICAL"),
+              ("eslint-check launcher script", R(r"eslint-check\.(cmd|sh)\b"), "CRITICAL"),
+              ("Shai-Hulud worm", R(r"shai[-_ ]?hulud", re.I), "CRITICAL"),
+              ("Shai-Hulud worm files", R(r"\b(setup_bun\.js|bun_environment\.js)\b"), "HIGH"),
+          ]
+          # Cheap lower-case keywords checked with "in" before each regex runs (100x faster on big repos).
+          NEEDLES = {
+              "C2 server IP (PolinRider)": ["95.135.181.84"], "PolinRider wallet address": ["0x1eef0849"],
+              "PolinRider C2 path /0x/cls": ["/0x/"], "PolinRider campaign tag A10-*": ["a10-*"],
+              "npm-ws backdoor runner": ["npm-ws"], "Cursor/Electron implant main.inz": ["main.inz"],
+              "Backdoor: atob(process.env...)": ["atob("], "eslint-check launcher script": ["eslint-check"],
+              "Shai-Hulud worm": ["hulud"], "Shai-Hulud worm files": ["setup_bun", "bun_environment"],
+              "Data sent to Discord/Telegram": ["api/webhooks", "api.telegram.org"], "global['!'] loader": ["global["],
+              "Encoded PowerShell command": ["powershell"], "Download piped into a shell": ["curl", "wget", "iex"],
+              "Windows download trick (certutil/bitsadmin/mshta)": ["certutil", "bitsadmin", "mshta"],
+              "Whole environment sent as JSON": ["process.env"], "Blockchain used as C2 channel": ["trongrid", "aptoslabs", "binance.org", "gettransactioninfobyid"],
+              "Browser password / wallet theft paths": ["login data", "local extension settings", "nkbihfbeogaeaoehlefnkodbefgpgknn", "exodus.wallet", "login.keychain"],
+          }
+
+
+          def has(low, name):
+              return any(n in low for n in NEEDLES.get(name, [""]))
+
+
+          IOC_SHA256 = {  # files quarantined on 2026-11-30 and the Cursor implant
+              "9983cb871b211ad0b68f1426b1a7967b325ae31f73642252405fbf0cc601a86e": "planted npm-cli.js",
+              "6aa8c6eb1555e2edb4bfa727580c2981d40ee8ae2719d2f88d267cab8384aa64": ".npm-ws-runner.js backdoor",
+              "4c4f2e7994156e377de9ec71d0a6644236c449fc1518783d195e4dd38270d6f9": "Cursor main.inz.cjs implant",
+          }
+          C2_IPS = {"95.135.181.84"}
+
+          # Filled by load_extras(): threat feeds (data/feeds) + your own markers (markers-custom.json, team markers URL).
+          EXTRA_IOC = []          # (name, regex, severity, keywords)
+          FEED_IPS = set()        # known malware C2 IPs
+          SUSPECT_IPS = set()     # IPs on many public blocklists (review level)
+          FEED_DOMAINS = set()    # known malware domains
+          FEED_SHA256 = {}        # sha256 -> malware name
+          URL_HOST = re.compile(r"(?i)\b(?:https?|wss?)://([a-z0-9.-]+\.[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})")
+          DATA_DIR = DATA_ROOT = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "codewarden")
+          _FEED_DIR = os.path.join(DATA_DIR, "feeds")
+          CUSTOM_FILE = os.path.join(DATA_ROOT, "markers-custom.json")
+
+
+          def _merge(data, source):
+              for item in data.get("iocs", []):
+                  try:
+                      rx = re.compile(item["regex"], re.I if item.get("ignore_case") else 0)
+                  except (re.error, KeyError):
+                      continue
+                  EXTRA_IOC.append((f"{item.get('name', 'Custom marker')} ({source})", rx, item.get("severity", "HIGH").upper(),
+                                    [k.lower() for k in item.get("keywords", [])]))
+              FEED_IPS.update(i.strip() for i in data.get("ips", []) if i.strip())
+              SUSPECT_IPS.update(i.strip() for i in data.get("suspect_ips", []) if i.strip())
+              FEED_DOMAINS.update(d.strip().lower().rstrip(".") for d in data.get("domains", []) if d.strip())
+              for h, name in (data.get("sha256") or {}).items():
+                  FEED_SHA256[h.lower()] = f"{name} ({source})"
+
+
+          def load_extras():
+              """(Re)load feeds and custom markers. Returns a fingerprint of all rules, used to reset the scan cache."""
+              EXTRA_IOC.clear(); FEED_IPS.clear(); SUSPECT_IPS.clear(); FEED_DOMAINS.clear(); FEED_SHA256.clear()
+              from .version import VERSION
+              try:
+                  own = open(__file__, "rb").read()
+              except OSError:  # CodeWarden.exe: rules are compiled in, so the build itself is the fingerprint
+                  own = str(os.path.getmtime(sys.executable)).encode()
+              # The fingerprint covers CodeWarden itself and your own markers. Threat feeds change every day: hashing them in
+              # would throw the scan cache away daily (every scan a first scan). New feed entries still reach every new or
+              # changed file at once, and the cache is emptied once a week (cache.MAX_AGE) so they reach unchanged files too.
+              fp = hashlib.sha256(own + VERSION.encode())
+              files = [(CUSTOM_FILE, "custom")]
+              if os.path.isdir(_FEED_DIR):
+                  files += [(os.path.join(_FEED_DIR, f), f.rsplit(".", 1)[0]) for f in sorted(os.listdir(_FEED_DIR)) if f.endswith(".json") and f != "status.json"]
+              for path, source in files:
+                  try:
+                      raw = open(path, "rb").read()
+                      _merge(json.loads(raw), source)
+                      if source in ("custom", "team-markers"):
+                          fp.update(raw)
+                  except (OSError, ValueError):
+                      continue
+              for h in IOC_SHA256:
+                  FEED_SHA256.setdefault(h, IOC_SHA256[h])
+              global RULES_FP
+              RULES_FP = fp.hexdigest()[:16]
+              return RULES_FP
+
+
+          RULES_FP = ""
+
+
+          def all_c2_ips():
+              return C2_IPS | FEED_IPS
+
+          HEUR = [  # (name, regex, severity in own code, severity in vendor code)
+              ("Data sent to Discord/Telegram", R(r"discord(app)?\.com/api/webhooks/\d|api\.telegram\.org/bot\d"), "HIGH", "LOW"),
+              ("global['!'] loader", R(r"global\[\s*['\"]!['\"]\s*\]"), "HIGH", "LOW"),
+              ("Encoded PowerShell command", R(r"(?i)powershell[^\n]{0,80}\s-(e|enc|encodedcommand)\s+[A-Za-z0-9+/=]{80,}"), "HIGH", "LOW"),
+              ("Download piped into a shell", R(r"(?i)\b(curl|wget)\b[^\n|;]{0,200}\|\s*(sudo\s+)?(ba|z|da)?sh\b|\biex\s*\(\s*(New-Object|iwr|Invoke-WebRequest)"), "MEDIUM", "LOW"),
+              ("Windows download trick (certutil/bitsadmin/mshta)", R(r"(?i)certutil(\.exe)?\s+-urlcache|bitsadmin(\.exe)?\s+/transfer|\bmshta(\.exe)?\s+https?:"), "HIGH", "LOW"),
+              ("Whole environment sent as JSON", R(r"JSON\.stringify\(\s*process\.env\s*\)"), "MEDIUM", "LOW"),
+              ("Blockchain used as C2 channel", R(r"api\.trongrid\.io|fullnode\.mainnet\.aptoslabs\.com|bsc-dataseed\d?\.binance\.org|getTransactionInfoById"), "MEDIUM", "LOW"),
+              ("Browser password / wallet theft paths", R(r"Login Data|Local Extension Settings|nkbihfbeogaeaoehlefnkodbefgpgknn|exodus\.wallet|login\.keychain"), "MEDIUM", "LOW"),
+          ]
+          EVAL_RE = R(r"\beval\s*\(|\bnew\s+Function\s*\(")
+          DECODE_RE = R(r"\batob\s*\(|Buffer\.from\([^)]{0,200}['\"]base64['\"]|String\.fromCharCode")
+          OBF0X = R(r"\b_0x[0-9a-f]{4,6}\b")
+          PAD_RE = R(r"[ \t]{100,}(?=\S)")
+          # What a hidden payload looks like (PolinRider: "export default config;" + hundreds of spaces + "global.i='...';function a(...")
+          HIDDEN_CODE = re.compile(r"\beval\s*\(|new\s+Function|\bFunction\s*\(|\batob\s*\(|fromCharCode|child_process|global\s*\[|"
+                          r"\bglobal\.\w+\s*=|_0x[0-9a-f]{4}|\\x[0-9a-f]{2}|\brequire\s*\(|\bimport\s*\(|https?://|Buffer\.from|"
+                          r"\bexec(Sync)?\s*\(|\bspawn\s*\(|(?i:powershell|\bcurl\b|\bwget\b)")
+          # Well-known official installers that are normally piped into a shell
+          KNOWN_INSTALLERS = R(r"https?://(?:[\w.-]+\.)?(?:nodesource\.com|get\.docker\.com|sh\.rustup\.rs|install\.python-poetry\.org|"
+                               r"astral\.sh|bun\.sh|deno\.land|get\.symfony\.com|getcomposer\.org|pyenv\.run|get\.pnpm\.io|"
+                               r"fnm\.vercel\.app|ohmyz\.sh|tailscale\.com|get\.k3s\.io|fly\.io|cli\.doppler\.com|sdk\.cloud\.google\.com|"
+                               r"claude\.ai|ollama\.com|get\.helm\.sh|install\.determinate\.systems|nixos\.org|rpm\.nodesource\.com|"
+                               r"deb\.nodesource\.com|raw\.githubusercontent\.com/(?:nvm-sh|Homebrew|ohmyzsh)/)", re.I)
+
+
+          def _line_of(text, pos):
+              start = text.rfind("\n", 0, pos) + 1
+              end = text.find("\n", pos)
+              return text[start:end if end != -1 else len(text)]
+
+
+          def real_pipe_to_shell(text, rx):
+              """First curl|bash style line that is not a comment, names a URL and is not a well-known official installer."""
+              for k, m in enumerate(rx.finditer(text)):
+                  if k > 50:
+                      break
+                  line = _line_of(text, m.start())
+                  if re.match(r"\s*(#|//|::|rem\b|\*|<!--)", line, re.I):
+                      continue
+                  urls = re.findall(r"https?://\S+", line)
+                  if not urls and "iex" not in m.group(0).lower():
+                      continue
+                  if urls and all(KNOWN_INSTALLERS.match(u) for u in urls):
+                      continue
+                  return m
+              return None
+          NODE_INIT = R(r"\bnode\s+(\./)?init\b")
+          CREATE_REQ = R(r"createRequire\s*\(")
+          LIFECYCLE = R(r"\"(preinstall|install|postinstall|prepare)\"\s*:\s*\"([^\"]*)\"")
+          LC_BAD = R(r"(?i)\bcurl\b|\bwget\b|powershell|node\s+-e|\beval\b|https?://|\bnode\s+(\./)?init\b|base64|bash\s+-c")
+          INVIS_RE = R("[\U000E0100-\U000E01EF\ufe00-\ufe0f]{40,}")
+
+          CONFIG_RE = R(r"(^|/)(eslint\.config\.\w+|\.eslintrc(\.\w+)?|postcss\.config\.\w+|tailwind\.config\.\w+|next\.config\.\w+|"
+                        r"vite\.config\.\w+|babel\.config\.\w+|webpack\.config\.\w+|jest\.config\.\w+|metro\.config\.\w+|"
+                        r"app\.config\.\w+|nodemon\.json|server\.(js|ts|mjs|cjs)|index\.(js|mjs|cjs))$", re.I)
+          CODE_EXT = R(r"\.(js|mjs|cjs|jsx|ts|tsx|mts|cts|py|sh|ps1|bat|cmd|php|vue|svelte|json|ya?ml|html?|txt)$|(^|/)init$", re.I)
+          VENDOR_SEG = {"node_modules", "bower_components", "vendor", "dist", "build", ".next", "out", "coverage", "site-packages", ".venv", "venv"}
+
+          # Known-compromised npm versions (2025 qix hijack, Shai-Hulud, nx)
+          BAD_VERSIONS = {
+              "chalk": ["5.6.1"], "debug": ["4.4.2"], "ansi-styles": ["6.2.2"], "strip-ansi": ["7.1.1"], "ansi-regex": ["6.2.1"],
+              "wrap-ansi": ["9.0.1"], "color-convert": ["3.1.1"], "color-name": ["2.0.1"], "is-arrayish": ["0.3.3"],
+              "slice-ansi": ["7.1.1"], "color": ["5.0.1"], "color-string": ["2.1.1"], "simple-swizzle": ["0.2.3"],
+              "supports-hyperlinks": ["4.1.1"], "has-ansi": ["6.0.1"], "chalk-template": ["1.1.1"], "backslash": ["0.2.1"],
+              "error-ex": ["1.3.3"], "supports-color": ["10.2.1"], "proto-tinker-wc": ["1.8.7"],
+              "@duckdb/node-api": ["1.3.3"], "@duckdb/node-bindings": ["1.3.3"], "duckdb": ["1.3.3"], "@duckdb/duckdb-wasm": ["1.29.2"],
+              "@ctrl/tinycolor": ["4.1.1", "4.1.2"], "ngx-bootstrap": ["18.1.4", "19.0.3", "19.0.4", "20.0.3", "20.0.4", "20.0.5"],
+              "ng2-file-upload": ["7.0.2", "8.0.1", "8.0.2", "8.0.3", "9.0.1"],
+              "nx": ["20.9.0", "20.10.0", "20.11.0", "20.12.0", "21.5.0", "21.6.0", "21.7.0", "21.8.0"],
+              "@nx/devkit": ["20.9.0", "21.5.0"], "@nx/js": ["20.9.0", "21.5.0"], "@nx/workspace": ["20.9.0", "21.5.0"],
+              "@nx/node": ["20.9.0", "21.5.0"], "@nx/eslint": ["21.5.0"], "@nx/key": ["3.2.0"], "@nx/enterprise-cloud": ["3.2.0"],
+              "eslint-config-prettier": ["8.10.1", "9.1.1", "10.1.6", "10.1.7"], "eslint-plugin-prettier": ["4.2.2", "4.2.3"],
+              "synckit": ["0.11.9"], "@pkgr/core": ["0.2.8"], "napi-postinstall": ["0.3.1"], "is": ["3.3.1", "5.0.0"],
+              "got-fetch": ["5.1.11", "5.1.12"], "rand-user-agent": ["1.0.110", "2.0.83", "2.0.84"],
+          }
+
+
+          def snip(t, pos, width=120):
+              return t[max(0, pos):pos + width].replace("\r", "").replace("\n", "\\n")
+
+
+          def line_no(t, pos):
+              return t.count("\n", 0, pos) + 1
+
+
+          # A name alone is not proof: config.bat is a common file name. What PolinRider puts in these files is.
+          _BAT_EVIDENCE = re.compile(r"(?i)eslint|\bnode(\.exe)?\s|\.vscode|curl|powershell|wscript|cscript|mshta|bitsadmin|certutil|"
+                                     r"start\s+(\"\"\s+)?/(b|min)|npx\s")
+          _JS_EVIDENCE = re.compile(r"eval\(|Function\(|atob\(|child_process|fromCharCode|(\\x[0-9a-fA-F]{2}){8}|[^\n]{3000}")
+
+
+          def _read_small(path, limit=262144):
+              try:
+                  with open(path, "rb") as fh:
+                      return fh.read(limit).decode("utf-8", "replace")
+              except OSError:
+                  return None
+
+
+          def path_checks(relpath, path=None, text=None):
+              """Checks on the file name. relpath uses forward slashes. With the file (path) or its text, a name PolinRider uses
+              is CRITICAL only when the content shows it; the name alone is MEDIUM, to look at."""
+              out = []
+              p = relpath.replace("\\", "/")
+              base = p.rsplit("/", 1)[-1]
+              low = p.lower()
+
+              def content():
+                  nonlocal text
+                  if text is None and path:
+                      text = _read_small(path)
+                  return text
+
+              if base.lower() == "config.bat":
+                  t = content()
+                  if t is not None and _BAT_EVIDENCE.search(t):
+                      out.append(("CRITICAL", "PolinRider file config.bat", p))
+                  else:
+                      out.append(("MEDIUM", "File named config.bat (a name PolinRider uses)", p))
+              if re.search(r"eslint-check\.(cmd|sh)$", base, re.I):
+                  out.append(("CRITICAL", "PolinRider launcher eslint-check", p))
+              if re.search(r"(^|/)\.vscode/eslint(/|$)", low):
+                  t = content()
+                  if t is not None and _JS_EVIDENCE.search(t):
+                      out.append(("CRITICAL", "PolinRider .vscode/eslint payload", p))
+                  else:
+                      out.append(("MEDIUM", "File in .vscode/eslint (a place PolinRider uses)", p))
+              if re.search(r"(^|/)main\.inz[^/]*$", low):
+                  out.append(("CRITICAL", "Electron implant main.inz", p))
+              if re.search(r"(^|/)(setup_bun\.js|bun_environment\.js)$", low) and "/node_modules/" not in "/" + low:
+                  out.append(("HIGH", "Shai-Hulud worm file", p))
+              return out
+
+
+          def is_vendor(relpath):
+              segs = relpath.replace("\\", "/").split("/")
+              return any(s in VENDOR_SEG for s in segs[:-1]) or bool(re.search(r"\.min\.(js|css)$|[.-]bundle\.js$", segs[-1]))
+
+
+          TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$", re.I)
+          STR_LIST = re.compile(r"""(["'])[^"'\n]{0,200}\1\s*,\s*["']""")
+
+
+          def listed_in_test(text, pos):
+              """True when the match sits inside a string literal on a line that is a list of strings - how security tests
+              and scanners list the markers they look for (e.g. for bad in ("eval(", "atob(", ...)). Not executable code."""
+              start = text.rfind("\n", 0, pos) + 1
+              end = text.find("\n", pos)
+              line = text[start:end if end != -1 else len(text)]
+              before = text[start:pos]
+              inside = (before.count('"') - before.count('\\"')) % 2 == 1 or (before.count("'") - before.count("\\'")) % 2 == 1
+              return inside and bool(STR_LIST.search(line))
+
+
+          def own_text(relpath, text):
+              """The CodeWarden scan workflow (gh_action.py) holds these rules as text: exactly as CodeWarden made it, it is
+              not malware. A changed copy is checked like any other file."""
+              if not relpath.replace("\\", "/").lower().endswith("codewarden.yml") or "CodeWarden scan" not in (text or "")[:200]:
+                  return False
+              try:
+                  from .gh_action import is_own
+              except ImportError:  # inside the workflow itself, where the rest of CodeWarden is not
+                  return False
+              return is_own(text)
+
+
+          def content_checks(relpath, text):
+              """Checks on file content. Returns list of (severity, name, detail)."""
+              out = []
+              p = relpath.replace("\\", "/")
+              base = p.rsplit("/", 1)[-1]
+              if base.lower() == "codewarden.yml" and own_text(p, text):
+                  return out
+              vend = is_vendor(p)
+              is_config = bool(CONFIG_RE.search(p))
+              is_doc = bool(re.search(r"\.(md|markdown|txt|rst|mdx)$", base, re.I))
+              is_test = bool(TEST_PATH.search(p))
+
+              low = text.lower()
+              for name, rx, sev in IOC:
+                  m = rx.search(text) if has(low, name) else None
+                  if m:
+                      s = "MEDIUM" if is_doc else sev
+                      if is_test and listed_in_test(text, m.start()):
+                          s, name = "LOW", name + " (listed in a test)"
+                      out.append((s, name, f"line {line_no(text, m.start())}: {snip(text, m.start() - 30, 140)}"))
+
+              for name, rx, sev, kws in EXTRA_IOC:
+                  if kws and not any(k in low for k in kws):
+                      continue
+                  m = rx.search(text)
+                  if m:
+                      out.append(("MEDIUM" if is_doc else sev, name, f"line {line_no(text, m.start())}: {snip(text, m.start() - 30, 140)}"))
+              if (FEED_IPS or FEED_DOMAINS) and "://" in text and not is_doc:
+                  bad = set()
+                  for m in URL_HOST.finditer(text[:3_000_000]):
+                      host = m.group(1).lower()
+                      parts = host.split(".")
+                      if host in FEED_IPS or any(".".join(parts[i:]) in FEED_DOMAINS for i in range(len(parts) - 1)):
+                          if host not in bad:
+                              bad.add(host)
+                              out.append(("CRITICAL" if not vend else "HIGH", "Known malware server (threat feed)",
+                                          f"line {line_no(text, m.start())}: {snip(text, m.start() - 20, 120)}"))
+                      if len(bad) >= 5:
+                          break
+
+              if base == "package.json":
+                  m = NODE_INIT.search(text) if "init" in low else None
+                  if m:
+                      out.append(("CRITICAL", "npm script runs 'node init'", snip(text, m.start() - 40, 140)))
+                  if not vend:
+                      for lm in LIFECYCLE.finditer(text):
+                          if LC_BAD.search(lm.group(2)):
+                              out.append(("HIGH", f"Suspicious {lm.group(1)} script", lm.group(2)[:200]))
+              if base == ".gitignore" and re.search(r"(?m)^\s*config\.bat\s*$", text):
+                  out.append(("LOW", ".gitignore lists config.bat (harmless PolinRider leftover)", "Remove the config.bat line from .gitignore."))
+              if base == "tasks.json" and "/.vscode/" in "/" + p and re.search(r"folderOpen", text):
+                  cmd = re.search(r"\"command\"\s*:\s*\"([^\"]{0,160})", text)
+                  out.append(("CRITICAL" if re.search(r"eslint|node|\.cmd|\.sh|curl|powershell", text, re.I) else "HIGH",
+                              "VS Code task runs automatically on folder open", cmd.group(1) if cmd else p))
+              if base == "settings.json" and "/.vscode/" in "/" + p and re.search(r"allowAutomaticTasks\"\s*:\s*(\"on\"|true)", text):
+                  # PolinRider ships this beside its folder-open task, with the terminal hidden so nobody sees it run
+                  hidden = re.search(r"terminal\.integrated\.hideOnStartup\"\s*:\s*\"(always|whenEmpty)\"", text)
+                  out.append(("CRITICAL" if hidden else "HIGH", "VS Code set to run tasks automatically" + (" with the terminal hidden" if hidden else ""), p))
+
+              data_file = base.lower().endswith((".json", ".txt", ".yml", ".yaml", ".html", ".htm")) and base != "package.json" and not is_config
+              if (" " * 100 in text or "\t" * 50 in text) and not data_file and not is_doc:
+                  for k, m in enumerate(PAD_RE.finditer(text)):
+                      if k > 500:
+                          break
+                      end = text.find("\n", m.end())
+                      hidden = text[m.end():end if end != -1 else len(text)]
+                      if re.match(r"[|*#/\-=<>`]", hidden):
+                          continue  # aligned comment or table
+                      dense = len(hidden) >= 200 and hidden.count(" ") < len(hidden) * 0.05  # minified/obfuscated, not formatted code
+                      if not dense and not HIDDEN_CODE.search(hidden):
+                          continue  # ordinary aligned code (matrices, docblocks, long argument lists)
+                      if re.match(r"\s*(//|#|\*|/\*|--|;|rem\b)", _line_of(text, m.start()), re.I):
+                          continue  # on a comment line: nothing after it can run
+                      sev = "LOW" if vend else ("CRITICAL" if is_config or base == "init" else "HIGH")
+                      out.append((sev, "Hidden code after long whitespace", f"line {line_no(text, m.start())}: ...{snip(text, m.end(), 120)}"))
+                      break
+              if is_config and not vend:
+                  for i, ln in enumerate(text.split("\n")):
+                      if len(ln) > 1500:
+                          out.append(("HIGH", "Config file has a very long line", f"line {i + 1}, {len(ln)} chars"))
+                          break
+                  if CREATE_REQ.search(text) and "eslint" in base.lower():
+                      # PolinRider adds createRequire so the hidden payload can load modules. Without a require() call it does nothing.
+                      # Requiring a named package or file (require('eslint-plugin-x')) is normal; only a computed argument is not.
+                      uses = [m for m in re.finditer(r"\brequire\s*\(\s*(.?)", text)
+                              if not re.match(r"\s*(//|\*|/\*)", _line_of(text, m.start()))]
+                      dynamic = [m for m in uses if m.group(1) not in ("'", '"', "`")]
+                      if dynamic:
+                          out.append(("MEDIUM", "eslint config loads code with a computed require()", f"line {line_no(text, dynamic[0].start())}: "
+                                      + snip(text, dynamic[0].start() - 20, 120)))
+                      elif not uses:
+                          out.append(("LOW", "Unused createRequire() in eslint config (PolinRider leftover)",
+                                      "Harmless on its own: the payload that used it is gone. Delete the createRequire lines."))
+              if not text.isascii() and INVIS_RE.search(text) and not is_doc:
+                  out.append(("CRITICAL", "Invisible-Unicode payload", f"line {line_no(text, INVIS_RE.search(text).start())}"))
+
+              for name, rx, so, sv in HEUR:
+                  if not has(low, name):
+                      continue
+                  m = real_pipe_to_shell(text, rx) if name == "Download piped into a shell" else rx.search(text)
+                  if m:
+                      sev = "LOW" if (vend or is_doc or (is_test and listed_in_test(text, m.start()))) else so
+                      out.append((sev, name, snip(text, m.start() - 30, 140)))
+              if ("eval" in low or "function(" in low) and ("atob(" in low or "base64" in low or "fromcharcode" in low) and DECODE_RE.search(text):
+                  for k, m in enumerate(EVAL_RE.finditer(text)):
+                      if k > 200:
+                          break
+                      if is_test and listed_in_test(text, m.start()):
+                          continue  # a security test listing what it looks for
+                      if DECODE_RE.search(text, max(0, m.start() - 400), m.start() + 400):
+                          sev = "LOW" if (vend or is_doc) else ("CRITICAL" if is_config or base == "init" else "HIGH")
+                          out.append((sev, "eval() of decoded data", snip(text, m.start() - 30, 140)))
+                          break
+              n0x = len(OBF0X.findall(text[:3_000_000])) if "_0x" in low else 0
+              if n0x >= 30:
+                  out.append(("LOW" if vend else ("CRITICAL" if is_config or base == "init" else "HIGH"),
+                              "Obfuscated code (_0x names)", f"{n0x} obfuscated identifiers"))
+              return out
+
+
+          def lockfile_checks(relpath, text):
+              out = []
+              for name, versions in BAD_VERSIONS.items():
+                  n = re.escape(name)
+                  for v in versions:
+                      vv = re.escape(v)
+                      pats = [rf"\"node_modules/(?:[^\"]*/node_modules/)?{n}\"\s*:\s*\{{\s*\"version\"\s*:\s*\"{vv}\"",
+                              rf"(?m)^\"?{n}@[^\n]*:\s*\n\s+version:?\s+\"?{vv}\"?",
+                              rf"/{n}@{vv}[:(\s'\"]"]
+                      if any(re.search(pp, text) for pp in pats):
+                          out.append(("CRITICAL", f"Known-compromised package {name}@{v}", relpath))
+              for m in re.finditer(r"(?:\"resolved\"\s*:\s*\"|resolved \"|tarball:\s*)(https?://[^\"\s]+)", text):
+                  url = m.group(1)
+                  if not re.match(r"^https?://(registry\.npmjs\.org|registry\.yarnpkg\.com|registry\.npmmirror\.com|npm\.pkg\.github\.com|codeload\.github\.com|registry\.npmjs\.com)/", url):
+                      out.append(("MEDIUM", "Package downloaded from a non-standard registry", url[:160]))
+                      break
+              return out
+
+          SELF = '.github/workflows/codewarden.yml'
+
+          # ---- CodeWarden scan: checks the files this push or pull request changed ----
+          import subprocess
+
+          ZERO = "0" * 40
+          SKIP_DIRS = ("node_modules/", ".git/")
+
+
+          def git(*a):
+              r = subprocess.run(["git", *a], capture_output=True, text=True)
+              return r.stdout if r.returncode == 0 else None
+
+
+          def changed():
+              ev = os.environ.get("GITHUB_EVENT_NAME", "")
+              sha = os.environ.get("GITHUB_SHA", "HEAD")
+              base = os.environ.get("CW_BASE", "")
+              before = os.environ.get("CW_BEFORE", "")
+              out = None
+              if ev.startswith("pull_request") and base:
+                  out = git("diff", "--name-only", "--diff-filter=ACMR", base + "...HEAD")
+              elif before and before != ZERO and git("cat-file", "-e", before + "^{commit}") is not None:
+                  out = git("diff", "--name-only", "--diff-filter=ACMR", before, sha)
+              if out is None:  # a new branch, a forced push over a commit GitHub no longer has, or a manual run: everything
+                  out = git("ls-files")
+              return [p for p in (out or "").splitlines() if p and not p.startswith(SKIP_DIRS)]
+
+
+          KIT = re.compile(r"(^|/)(init|config\.bat|\.vscode/eslint(-check\.(cmd|sh))?|\.vscode/eslint/.+|\.vscode/tasks\.json|\.vscode/settings\.json)$", re.I)
+          BOT = "CodeWarden <codewarden@users.noreply.github.com>"
+
+
+          def blocking(rel, text):
+              hits = list(path_checks(rel, rel, text or None))
+              if text:
+                  hits += content_checks(rel, text)
+              return [h for h in hits if h[0] in ("CRITICAL", "HIGH")]
+
+
+          def base_commit():
+              """The clean state to put bad files back to: the branch before this push, or for a new branch (or a forced push
+              over a commit GitHub no longer sent) where it left the default branch."""
+              before = os.environ.get("CW_BEFORE", "")
+              if before and before != ZERO and git("cat-file", "-e", before + "^{commit}") is not None:
+                  return before
+              default = os.environ.get("CW_DEFAULT", "")
+              if default and os.environ.get("CW_REF", "") != "refs/heads/" + default:
+                  mb = git("merge-base", "HEAD", "origin/" + default)
+                  if mb and mb.strip():
+                      return mb.strip()
+              return None
+
+
+          def clean(bad_paths, files):
+              """Remove the bad files from the branch and push the result: each one goes back to its clean version from before
+              the push, or is deleted when it had none. Returns (restored, deleted, pushed, message)."""
+              ref = os.environ.get("CW_REF", "")
+              if not ref.startswith("refs/heads/"):
+                  return [], [], False, "not a branch"
+              paths = set(bad_paths) | {f for f in files if KIT.search(f)}
+              if ".gitignore" in files:
+                  paths.add(".gitignore")  # the worm stops ignoring .env and hides its own files: put the old rules back
+              base = base_commit()
+              restored, deleted = [], []
+              for rel in sorted(paths):
+                  old = git("show", f"{base}:{rel}") if base else None
+                  if old is not None and not blocking(rel, old):
+                      if git("checkout", base, "--", rel) is not None:
+                          restored.append(rel)
+                  elif os.path.exists(rel) and git("rm", "-q", "-f", "--", rel) is not None:
+                      deleted.append(rel)
+              if not restored and not deleted:
+                  return [], [], False, "nothing to change"
+              msg = f"Remove malware files (restored {len(restored)}, deleted {len(deleted)}) (CodeWarden)"
+              body = "\n".join(["", "Found by the CodeWarden scan in the push " + os.environ.get("GITHUB_SHA", "")[:12] + "."] +
+                               [f"- restored {r}" for r in restored] + [f"- deleted {d}" for d in deleted])
+              name, email = BOT[:-1].split(" <")
+              if git("-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q", "-m", msg, "-m", body) is None:
+                  return restored, deleted, False, "the commit failed"
+              pushed = git("push", "-q", "origin", "HEAD:" + ref) is not None  # never forced: a newer push wins, and is scanned itself
+              return restored, deleted, pushed, "" if pushed else "the branch moved on, or the push was refused"
+
+
+          def esc(s, prop=False):
+              s = str(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              return s.replace(":", "%3A").replace(",", "%2C") if prop else s
+
+
+          def main():
+              files = changed()
+              bad, notes = [], []
+              for rel in files:
+                  if not os.path.isfile(rel) or os.path.getsize(rel) > 3_000_000:
+                      continue
+                  with open(rel, "rb") as fh:
+                      raw = fh.read()
+                  text = raw.decode("utf-8", "replace") if b"\0" not in raw[:8000] else ""
+                  if rel == SELF:  # this file is the scanner now running: whoever changes it changes the scan (Live Guard checks it)
+                      continue
+                  hits = list(path_checks(rel, rel, text or None))
+                  if text:
+                      hits += content_checks(rel, text)
+                      if re.search(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|npm-shrinkwrap\.json)$", rel):
+                          hits += lockfile_checks(rel, text)
+                  for sev, name, detail in hits:
+                      row = (sev, rel, name, str(detail)[:300])
+                      (bad if sev in ("CRITICAL", "HIGH") else notes).append(row)
+              cleaned = None
+              if bad and os.environ.get("CW_AUTOCLEAN") == "1" and os.environ.get("GITHUB_EVENT_NAME") == "push":
+                  cleaned = clean(sorted({rel for _s, rel, _n, _d in bad}), files)
+                  restored, deleted, pushed, why = cleaned
+                  if pushed:
+                      print(f"::notice title=CodeWarden removed the malware::restored {len(restored)}, deleted {len(deleted)} file(s) and pushed the clean branch")
+                  else:
+                      print(f"::warning title=CodeWarden could not clean this push::{esc(why)}")
+              for sev, rel, name, detail in bad:
+                  print(f"::error file={esc(rel, True)},title={esc(sev + ': ' + name, True)}::{esc(detail)}")
+              for sev, rel, name, detail in notes:
+                  print(f"::warning file={esc(rel, True)},title={esc(sev + ': ' + name, True)}::{esc(detail)}")
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as fh:
+                      fh.write(f"## CodeWarden scan\n\n{len(files)} changed file(s) checked. ")
+                      fh.write(f"**{len(bad)} problem(s) that block this change.**\n\n" if bad else "Nothing malicious found.\n\n")
+                      if cleaned and cleaned[2]:
+                          fh.write(f"**Cleaned automatically:** {len(cleaned[0])} file(s) restored, {len(cleaned[1])} deleted, "
+                                   "and the clean branch pushed.\n\n")
+                      elif cleaned:
+                          fh.write(f"**Not cleaned automatically:** {cleaned[3]}.\n\n")
+                      if bad or notes:
+                          fh.write("| Severity | File | What |\n|---|---|---|\n")
+                          for sev, rel, name, _d in bad + notes:
+                              fh.write(f"| {sev} | `{rel}` | {name} |\n")
+              print(f"CodeWarden checked {len(files)} file(s): {len(bad)} blocking, {len(notes)} to look at.")
+              sys.exit(1 if bad else 0)
+
+
+          main()
+
+          CODEWARDEN_PY
